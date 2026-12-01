@@ -53,27 +53,21 @@ CPU 온도를 화면과 트레이 아이콘에 표시하고, 온도가 높아지
 
 ## 빌드
 ```bash
-dotnet publish -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none -o publish
+dotnet publish -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -o publish
 ```
-결과물: `publish\CpuT.exe` (단일 파일)
+결과물: `publish\CpuT.exe`와 DLL 2개. DLL은 exe 옆에 두고, 사용자 임시 폴더에 풀지 않습니다.
 
-실행 중인 CpuT가 있으면 exe를 덮어쓸 수 없으니 먼저 트레이 메뉴에서 종료하세요.
-
-## 로그인 시 자동 실행
-UAC 창 없이 관리자 권한으로 실행되도록 작업 스케줄러에 등록합니다. **관리자 권한 PowerShell**에서 실행하세요.
-
+## 배포 (설치 + 로그인 시 자동 실행)
+**관리자 권한 PowerShell**에서 빌드 후 실행합니다.
 ```powershell
-$exe = 'C:\CpuT\publish\CpuT.exe'
-$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-$action = New-ScheduledTaskAction -Execute $exe -WorkingDirectory (Split-Path $exe)
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
-$trigger.Delay = 'PT10S'
-$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
-Register-ScheduledTask -TaskName 'CpuT' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force -ErrorAction Stop
+.\deploy.ps1
 ```
-- 배터리에서도 실행되고, 충전기를 뽑아도 꺼지지 않으며, 실행 시간 제한이 없도록 설정합니다(작업 스케줄러 기본값은 반대).
+- `publish` 폴더를 **`C:\Program Files\CpuT`**(관리자만 수정 가능)에 복사합니다.
+- 작업 스케줄러 `CpuT` 작업이 그 exe를 로그인 10초 뒤 UAC 창 없이 관리자 권한으로 실행하게 등록합니다. 배터리에서도 실행되고, 충전기를 뽑아도 꺼지지 않으며, 실행 시간 제한이 없습니다(작업 스케줄러 기본값은 반대).
+- 실행 중인 CpuT를 끄고 새 버전으로 다시 켭니다.
 - 해제: 작업 스케줄러에서 `CpuT` 작업을 사용 안 함 또는 삭제.
+
+**보안상 이유:** 앱이 UAC 없이 관리자 권한으로 실행되기 때문에, 실행 파일은 일반 사용자가 수정할 수 없는 곳에 있어야 합니다. 그렇지 않으면 일반 권한 프로그램이 exe를 바꿔치기해서 관리자 권한을 얻을 수 있습니다. 같은 이유로 전원 설정은 `powercfg`를 실행하지 않고 Windows 전원 API(`powrprof.dll`)를 직접 호출합니다.
 
 ## 저장 파일
 | 파일 | 내용 |
@@ -108,3 +102,4 @@ powercfg /setactive SCHEME_CURRENT
 | `OutlinedLabel.cs` | 테두리 있는 글자 라벨 |
 | `app.manifest` | 관리자 권한 요청 |
 | `app.ico` | 앱 아이콘 |
+| `deploy.ps1` | `Program Files` 설치 + 자동 실행 등록 (관리자 권한) |

@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Drawing.Text;
 using System.Management;
 using System.Runtime.InteropServices;
@@ -36,6 +35,13 @@ public class MainForm : Form
     private readonly NotifyIcon _tray = new() { Text = "CPU 온도", Visible = true };
     private string? _trayText;
     private string _batteryText = "";
+    private IHardware? _cpu;
+    private ISensor? _packageSensor;
+    private ISensor? _powerSensor;
+    private ISensor[] _clockSensors = [];
+    private float? _temp;
+    private string _tempText = "";
+    private string _powerText = "";
     private int _tick;
     private int _modeMHz = DefaultMaxFreqMHz; // 선택한 모드의 최고 속도
     private bool _emergency;
@@ -103,8 +109,8 @@ public class MainForm : Form
 
         if (!PawnIo.IsInstalled)
         {
-            _packageTemp.Text = "CPU --°C";
-            _powerInfo.Text = "PawnIO 드라이버 필요\nhttps://pawnio.eu";
+            _tempText = "CPU --°C";
+            _powerText = "PawnIO 드라이버 필요\nhttps://pawnio.eu";
             return;
         }
 
@@ -196,33 +202,49 @@ public class MainForm : Form
         Location = new Point(Math.Clamp(p.X, wa.Left, wa.Right - Width), Math.Clamp(p.Y, wa.Top, wa.Bottom - Height));
     }
 
+    // 쓰는 센서는 처음 한 번만 찾아 두고 매초 다시 찾지 않는다 (CPU 센서 목록은 실행 중에 바뀌지 않음)
+    private bool FindSensors()
+    {
+        _cpu = _computer.Hardware.FirstOrDefault(h => h.HardwareType == HardwareType.Cpu);
+        if (_cpu == null)
+            return false;
+        _cpu.Update();
+        // "Distance to TjMax" 센서는 온도가 아니라 한계까지 남은 값이라 제외
+        var temps = _cpu.Sensors.Where(s => s.SensorType == SensorType.Temperature && !s.Name.Contains("Distance")).ToList();
+        _packageSensor = temps.FirstOrDefault(s => s.Name.Contains("Package")) ?? temps.FirstOrDefault();
+        _powerSensor = _cpu.Sensors.FirstOrDefault(s => s.SensorType == SensorType.Power && s.Name == "CPU Package");
+        // Bus Speed는 코어 속도가 아니라 제외
+        _clockSensors = _cpu.Sensors.Where(s => s.SensorType == SensorType.Clock && !s.Name.Contains("Bus")).ToArray();
+        return true;
+    }
+
     private void UpdateTemperatures()
     {
-        var cpu = _computer.Hardware.FirstOrDefault(h => h.HardwareType == HardwareType.Cpu);
-        if (cpu == null)
+        if (_cpu == null && !FindSensors())
         {
-            _packageTemp.Text = "CPU 없음";
+            _tempText = "CPU 없음";
+            if (Visible)
+                ApplyLabels();
             return;
         }
 
-        cpu.Update();
+        _cpu!.Update();
 
-        // "Distance to TjMax" 센서는 온도가 아니라 한계까지 남은 값이라 제외
-        var temps = cpu.Sensors.Where(s => s.SensorType == SensorType.Temperature && s.Value.HasValue && !s.Name.Contains("Distance")).ToList();
-        var package = temps.FirstOrDefault(s => s.Name.Contains("Package")) ?? temps.FirstOrDefault();
-        _packageTemp.Text = package == null ? "CPU N/A" : $"CPU {package.Value:0}°C";
-        _packageTemp.ForeColor = TempColor(package?.Value);
+        _temp = _packageSensor?.Value;
+        _tempText = _temp is float t ? $"CPU {t:0}°C" : "CPU N/A";
 
-        var cpuPower = cpu.Sensors.FirstOrDefault(s => s.SensorType == SensorType.Power && s.Name == "CPU Package")?.Value;
         if (_tick++ % BatteryIntervalSec == 0)
             _batteryText = BatteryText();
-        _powerInfo.Text = $"CPU {(cpuPower is float w ? $"{w:0}W" : "--")} · {_batteryText}";
-        _tray.Text = $"{_packageTemp.Text}\n{_powerInfo.Text}";
-        UpdateTrayIcon(package == null ? "--" : $"{package.Value:0}", package == null ? Color.Gray : TempColor(package.Value));
+        _powerText = $"CPU {(_powerSensor?.Value is float w ? $"{w:0}W" : "--")} · {_batteryText}";
 
-        if (package?.Value is float temp)
+        string tip = $"{_tempText}\n{_powerText}";
+        if (_tray.Text != tip)
+            _tray.Text = tip;
+        UpdateTrayIcon(_temp is float t2 ? $"{t2:0}" : "--", _temp is float t3 ? TempColor(t3) : Color.Gray);
+
+        if (_temp is float temp)
         {
-            AdjustLimit(temp, MaxCoreClockMHz(cpu));
+            AdjustLimit(temp, MaxCoreClockMHz());
 
             // 오버레이를 숨겨 뒀어도 85°C 이상이면 자동으로 띄우고, 80°C 이하로 식으면 다시 숨긴다
             bool hot = temp >= LimitStartTemp || (_hotAlert && temp > LimitReleaseTemp);
@@ -232,11 +254,35 @@ public class MainForm : Form
                 Visible = _overlayVisible || _hotAlert;
             }
         }
+
+        // 오버레이가 숨겨져 있으면 글자·레이아웃 계산을 건너뛴다 (다시 보일 때 OnVisibleChanged에서 반영)
+        if (Visible)
+            ApplyLabels();
     }
 
-    // 가장 빠른 코어의 현재 속도(MHz). Bus Speed는 코어 속도가 아니라 제외
-    private static float? MaxCoreClockMHz(IHardware cpu) =>
-        cpu.Sensors.Where(s => s.SensorType == SensorType.Clock && s.Value.HasValue && !s.Name.Contains("Bus")).Max(s => s.Value);
+    private void ApplyLabels()
+    {
+        _packageTemp.Text = _tempText;
+        _packageTemp.ForeColor = TempColor(_temp);
+        _powerInfo.Text = _powerText;
+    }
+
+    protected override void OnVisibleChanged(EventArgs e)
+    {
+        base.OnVisibleChanged(e);
+        if (Visible)
+            ApplyLabels();
+    }
+
+    // 가장 빠른 코어의 현재 속도(MHz)
+    private float? MaxCoreClockMHz()
+    {
+        float? max = null;
+        foreach (var s in _clockSensors)
+            if (s.Value is float v && (max == null || v > max))
+                max = v;
+        return max;
+    }
 
     // 충전/방전 전력은 Windows 배터리 정보(root\wmi BatteryStatus, mW 단위)에서 읽는다
     private string BatteryText()
@@ -361,26 +407,46 @@ public class MainForm : Form
         _limitInfo.Visible = _limitInfo.Text != "";
     }
 
+    // Windows 전원 설정 GUID (powercfg의 SUB_PROCESSOR / PROCFREQMAX / PROCTHROTTLEMAX)
+    private static readonly Guid SubProcessor = new("54533251-82be-4824-96c1-47b60b740d00");
+    private static readonly Guid ProcFreqMax = new("75b0ae3f-bce0-45a7-8c89-c9611c25e100");
+    private static readonly Guid ProcThrottleMax = new("bc5038f7-23e0-4960-96da-33abaf5935ec");
+
+    [DllImport("powrprof.dll")]
+    private static extern uint PowerGetActiveScheme(IntPtr userRootPowerKey, out IntPtr activePolicyGuid);
+    [DllImport("powrprof.dll")]
+    private static extern uint PowerWriteACValueIndex(IntPtr rootPowerKey, ref Guid schemeGuid, ref Guid subGroupGuid, ref Guid settingGuid, uint value);
+    [DllImport("powrprof.dll")]
+    private static extern uint PowerWriteDCValueIndex(IntPtr rootPowerKey, ref Guid schemeGuid, ref Guid subGroupGuid, ref Guid settingGuid, uint value);
+    [DllImport("powrprof.dll")]
+    private static extern uint PowerSetActiveScheme(IntPtr userRootPowerKey, ref Guid schemeGuid);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr LocalFree(IntPtr hMem);
+
     // "최대 프로세서 주파수"(MHz, 0 = 제한 없음)를 충전기/배터리 양쪽에 설정하고 즉시 적용
-    private static void SetMaxFrequency(int mhz)
-    {
-        RunPowercfg($"/setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PROCFREQMAX {mhz}");
-        RunPowercfg($"/setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR PROCFREQMAX {mhz}");
-        RunPowercfg("/setactive SCHEME_CURRENT");
-    }
+    private static void SetMaxFrequency(int mhz) => WriteProcessorSetting(ProcFreqMax, mhz);
 
     // 충전기/배터리 양쪽의 "최대 프로세서 상태"를 바꾸고 즉시 적용
-    private static void SetMaxProcessorState(int percent)
-    {
-        RunPowercfg($"/setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMAX {percent}");
-        RunPowercfg($"/setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMAX {percent}");
-        RunPowercfg("/setactive SCHEME_CURRENT");
-    }
+    private static void SetMaxProcessorState(int percent) => WriteProcessorSetting(ProcThrottleMax, percent);
 
-    private static void RunPowercfg(string args)
+    // 외부 프로그램(powercfg)을 띄우지 않고 Windows 전원 API를 직접 호출한다.
+    // (빠르고, 실행 폴더에 심어 둔 가짜 powercfg.exe가 관리자 권한으로 실행될 위험도 없음)
+    private static void WriteProcessorSetting(Guid setting, int value)
     {
-        using var p = Process.Start(new ProcessStartInfo("powercfg", args) { CreateNoWindow = true, UseShellExecute = false });
-        p?.WaitForExit();
+        if (PowerGetActiveScheme(IntPtr.Zero, out IntPtr schemePtr) != 0)
+            return;
+        try
+        {
+            var scheme = Marshal.PtrToStructure<Guid>(schemePtr);
+            var sub = SubProcessor;
+            PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref sub, ref setting, (uint)value);
+            PowerWriteDCValueIndex(IntPtr.Zero, ref scheme, ref sub, ref setting, (uint)value);
+            PowerSetActiveScheme(IntPtr.Zero, ref scheme);
+        }
+        finally
+        {
+            LocalFree(schemePtr);
+        }
     }
 
     protected override void OnFormClosed(FormClosedEventArgs e)
