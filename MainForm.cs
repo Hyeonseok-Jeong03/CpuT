@@ -21,10 +21,13 @@ public class MainForm : Form
 
     private const int BatteryIntervalSec = 3; // 배터리 정보는 조회 비용이 커서 몇 초에 한 번만 읽음
     private const int MaxLimit = 100;            // 평소 최대 프로세서 상태 (100 미만이면 부스트가 꺼짐)
-    // 트레이 메뉴에서 고르는 모드별 최고 속도. 앱을 켜면 항상 "기본"으로 시작
+    // 트레이 메뉴에서 고르는 모드별 최고 속도. 앱을 켜면 항상 "자동"으로 시작
     private const int EcoMaxFreqMHz = 2000;      // 절전: 가벼운 작업·유휴 때 온도를 더 낮춤
     private const int DefaultMaxFreqMHz = 3000;  // 기본: 4.9GHz 순간 부스트로 온도가 튀는 것 방지
-    private const int BoostMaxFreqMHz = 3500;    // 부스트 (앱 실행 중에만)
+    private const int BoostMaxFreqMHz = 3500;    // 부스트
+    private const int AutoMode = -1;             // 자동: 식어 있으면 부스트, 따뜻해지면 미리 기본으로
+    private const int AutoBoostTemp = 72;        // 자동 모드에서 이 온도 이하면 부스트 상한 허용
+    private const int AutoDefaultTemp = 75;      // 자동 모드에서 이 온도 이상이면 기본 상한으로 (72~75°C는 유지해 오락가락 방지)
 
     private readonly Computer _computer = new() { IsCpuEnabled = true };
     private readonly OutlinedLabel _packageTemp = new() { AutoSize = true, Font = new Font("Segoe UI", 22, FontStyle.Bold), ForeColor = Color.White };
@@ -43,7 +46,8 @@ public class MainForm : Form
     private string _tempText = "";
     private string _powerText = "";
     private int _tick;
-    private int _modeMHz = DefaultMaxFreqMHz; // 선택한 모드의 최고 속도
+    private int _modeMHz = AutoMode;         // 선택한 모드의 최고 속도 (AutoMode면 온도에 따라 결정)
+    private bool _autoBoost;                 // 자동 모드에서 지금 부스트 상한을 허용 중인지
     private bool _emergency;
     private int _capMHz = DefaultMaxFreqMHz; // 지금 걸려 있는 최고 속도 (온도 때문에 TopFreqMHz보다 낮아질 수 있음)
     private bool _moveMode;                  // 트레이 메뉴 "위치 이동" 중: 클릭 통과를 끄고 끌어서 옮길 수 있음
@@ -53,8 +57,11 @@ public class MainForm : Form
     private static readonly string PositionPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CpuT", "position.txt");
     private bool _overlayVisible;            // 사용자가 메뉴에서 고른 표시 여부. 앱을 켜면 항상 숨긴 상태로 시작 (온도 감시·보호는 계속 동작)
     private bool _hotAlert;                  // 85°C 이상이라 숨겨 둔 오버레이를 잠시 띄운 상태 (80°C 이하로 식으면 해제)
+    // 이 파일이 있으면 85°C 이상이어도 오버레이를 자동으로 띄우지 않음 (과열 보호는 그대로 동작)
+    private static readonly string NoHotPopupPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CpuT", "no-hot-popup");
+    private bool _hotPopup = !File.Exists(NoHotPopupPath);
 
-    private int TopFreqMHz => _modeMHz;
+    private int TopFreqMHz => _modeMHz != AutoMode ? _modeMHz : _autoBoost ? BoostMaxFreqMHz : DefaultMaxFreqMHz;
 
     public MainForm()
     {
@@ -73,8 +80,9 @@ public class MainForm : Form
         // 모드 3개 중 하나만 체크되는 메뉴
         var modeItems = new[]
         {
+            new ToolStripMenuItem($"자동 ({DefaultMaxFreqMHz / 1000.0:0.0}~{BoostMaxFreqMHz / 1000.0:0.0}GHz)") { Tag = AutoMode, Checked = true },
             new ToolStripMenuItem($"절전 (최대 {EcoMaxFreqMHz / 1000.0:0.0}GHz)") { Tag = EcoMaxFreqMHz },
-            new ToolStripMenuItem($"기본 (최대 {DefaultMaxFreqMHz / 1000.0:0.0}GHz)") { Tag = DefaultMaxFreqMHz, Checked = true },
+            new ToolStripMenuItem($"기본 (최대 {DefaultMaxFreqMHz / 1000.0:0.0}GHz)") { Tag = DefaultMaxFreqMHz },
             new ToolStripMenuItem($"부스트 (최대 {BoostMaxFreqMHz / 1000.0:0.0}GHz)") { Tag = BoostMaxFreqMHz },
         };
         foreach (var item in modeItems)
@@ -91,6 +99,9 @@ public class MainForm : Form
         var overlayItem = new ToolStripMenuItem("오버레이 표시") { CheckOnClick = true, Checked = _overlayVisible };
         overlayItem.CheckedChanged += (_, _) => SetOverlayVisible(overlayItem.Checked);
         menu.Items.Add(overlayItem);
+        var hotPopupItem = new ToolStripMenuItem("85°C 넘으면 자동 표시") { CheckOnClick = true, Checked = _hotPopup };
+        hotPopupItem.CheckedChanged += (_, _) => SetHotPopup(hotPopupItem.Checked);
+        menu.Items.Add(hotPopupItem);
         var moveItem = new ToolStripMenuItem("위치 이동") { CheckOnClick = true };
         moveItem.CheckedChanged += (_, _) => SetMoveMode(moveItem.Checked);
         menu.Items.Add(moveItem);
@@ -115,7 +126,7 @@ public class MainForm : Form
         }
 
         _computer.Open();
-        SetMaxFrequency(DefaultMaxFreqMHz); // 항상 기본 속도로 시작
+        SetMaxFrequency(DefaultMaxFreqMHz); // 기본 속도에서 시작 (자동 모드는 식어 있으면 1초에 0.2GHz씩 부스트까지 올라감)
         SetMaxProcessorState(MaxLimit);     // 이전 실행이 비정상 종료돼 남은 온도 제한 초기화
         _timer.Tick += (_, _) => UpdateTemperatures();
         _timer.Start();
@@ -156,6 +167,22 @@ public class MainForm : Form
     {
         _overlayVisible = on;
         Visible = on || _hotAlert;
+    }
+
+    private void SetHotPopup(bool on)
+    {
+        _hotPopup = on;
+        if (on)
+        {
+            File.Delete(NoHotPopupPath);
+        }
+        else
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(NoHotPopupPath)!);
+            File.WriteAllText(NoHotPopupPath, "");
+            _hotAlert = false; // 지금 과열로 떠 있던 오버레이도 바로 숨김
+            Visible = _overlayVisible;
+        }
     }
 
     // 위치 이동 중에는 배경을 회색으로 보이게 하고 클릭 통과를 꺼서 끌 수 있게 한다
@@ -247,7 +274,7 @@ public class MainForm : Form
             AdjustLimit(temp, MaxCoreClockMHz());
 
             // 오버레이를 숨겨 뒀어도 85°C 이상이면 자동으로 띄우고, 80°C 이하로 식으면 다시 숨긴다
-            bool hot = temp >= LimitStartTemp || (_hotAlert && temp > LimitReleaseTemp);
+            bool hot = _hotPopup && (temp >= LimitStartTemp || (_hotAlert && temp > LimitReleaseTemp));
             if (hot != _hotAlert)
             {
                 _hotAlert = hot;
@@ -368,11 +395,23 @@ public class MainForm : Form
             changed = true;
         }
 
+        // 자동 모드: 72°C 이하면 부스트 상한 허용, 75°C 이상이면 기본 상한으로 미리 낮춤
+        if (_modeMHz == AutoMode)
+        {
+            bool autoBoost = temp <= AutoBoostTemp || (_autoBoost && temp < AutoDefaultTemp);
+            if (autoBoost != _autoBoost)
+            {
+                _autoBoost = autoBoost;
+                changed = true;
+            }
+        }
+
         // 제한이 실제 속도보다 한참 높으면(전력 제한 등으로 이미 느린 경우) 낮춰도 효과가 없으므로 실제 속도 바로 아래부터 낮춘다
         int from = clockMHz is float c && c < _capMHz - 2 * LimitStepMHz ? (int)c / 100 * 100 : _capMHz;
         int next = temp >= LimitStartTemp ? Math.Max(MinFreqMHz, from - LimitStepMHz)
                  : temp <= LimitReleaseTemp ? Math.Min(TopFreqMHz, _capMHz + LimitStepMHz)
                  : _capMHz;
+        next = Math.Min(next, TopFreqMHz); // 자동 모드에서 상한이 내려가면 바로 따라 내려감
         if (next != _capMHz)
         {
             _capMHz = next;
